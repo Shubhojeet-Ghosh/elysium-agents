@@ -11,6 +11,15 @@ logger = get_logger()
 
 # Top chunk hits returned from team_knowledge_base per query
 QDRANT_TEAM_KB_CHUNK_LIMIT = 15
+QDRANT_TEAM_KB_PAYLOAD_FIELDS = (
+    "kb_id",
+    "knowledge_source",
+    "source_type",
+    "knowledge_type",
+    "created_at",
+    "text_index",
+    "text_content",
+)
 
 
 async def search_team_knowledge_base(kb_ids: list[str], vector: list, limit: int = 15) -> list:
@@ -40,7 +49,7 @@ async def search_team_knowledge_base(kb_ids: list[str], vector: list, limit: int
             vector=vector,
             filters=filters,
             limit=limit,
-            with_payload=True,
+            with_payload=list(QDRANT_TEAM_KB_PAYLOAD_FIELDS),
         )
 
         logger.info(

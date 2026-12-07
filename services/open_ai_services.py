@@ -1,5 +1,10 @@
+import asyncio
+import time
+from contextvars import ContextVar
 from typing import List, Optional, Dict, Any, AsyncGenerator, Union, Type, TypeVar
-from openai import AsyncOpenAI
+
+import httpx
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 from pydantic import BaseModel
 from logging_config import get_logger
 from config.settings import settings
@@ -8,22 +13,151 @@ T = TypeVar('T', bound=BaseModel)
 
 logger = get_logger()
 
-# Initialize OpenAI client
+# httpx default keepalive_expiry is 5s — idle chat gaps always paid a fresh TLS handshake.
+_OPENAI_KEEPALIVE_EXPIRY_SECONDS = 60.0
+_OPENAI_KEEPALIVE_PING_SECONDS = 45.0
+_OPENAI_ORIGIN_URL = "https://api.openai.com/v1"
+
 _openai_client: Optional[AsyncOpenAI] = None
+_openai_http_client: Optional[httpx.AsyncClient] = None
+_openai_keepalive_task: Optional[asyncio.Task] = None
+_openai_using_http2 = False
+_openai_http_trace: ContextVar[dict[str, float] | None] = ContextVar(
+    "openai_http_trace",
+    default=None,
+)
+
+
+class _TracedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
+    """Injects httpcore trace callbacks so embeddings logs can split handshake vs request."""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if _openai_http_trace.get() is not None:
+            request.extensions["trace"] = _record_openai_http_trace
+        return await super().handle_async_request(request)
+
+
+async def _record_openai_http_trace(event_name: str, info: dict[str, Any]) -> None:
+    timings = _openai_http_trace.get()
+    if timings is not None:
+        timings[event_name] = time.perf_counter()
+
+
+def _openai_http_limits() -> httpx.Limits:
+    return httpx.Limits(
+        max_connections=100,
+        max_keepalive_connections=20,
+        keepalive_expiry=_OPENAI_KEEPALIVE_EXPIRY_SECONDS,
+    )
+
+
+def _build_openai_http_client() -> httpx.AsyncClient:
+    global _openai_using_http2
+    limits = _openai_http_limits()
+    try:
+        import h2  # noqa: F401
+        _openai_using_http2 = True
+        transport = _TracedAsyncHTTPTransport(http2=True, limits=limits)
+    except ImportError:
+        _openai_using_http2 = False
+        transport = _TracedAsyncHTTPTransport(http2=False, limits=limits)
+    return DefaultAsyncHttpxClient(transport=transport, limits=limits)
+
+
+def _format_openai_http_trace(timings: dict[str, float], texts: list[str]) -> str:
+    tcp_started = timings.get("connection.connect_tcp.started")
+    tls_complete = timings.get("connection.start_tls.complete")
+    reused = tcp_started is None
+    handshake_ms = 0.0
+    if tcp_started is not None and tls_complete is not None:
+        handshake_ms = (tls_complete - tcp_started) * 1000
+    chars = sum(len(text) for text in texts)
+    return (
+        f"texts={len(texts)}, chars={chars}, "
+        f"connection={'reused' if reused else 'new'}, "
+        f"handshake={handshake_ms:.0f}ms"
+    )
 
 
 def get_openai_client() -> AsyncOpenAI:
     """
     Get or create the OpenAI client instance.
-    Uses singleton pattern to reuse the client.
-    
-    Returns:
-        AsyncOpenAI: The OpenAI client instance
+    Reuses one AsyncOpenAI + httpx pool so TLS handshakes are not paid per request.
     """
-    global _openai_client
+    global _openai_client, _openai_http_client
     if _openai_client is None:
-        _openai_client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+        _openai_http_client = _build_openai_http_client()
+        _openai_client = AsyncOpenAI(
+            api_key=settings.OPENAI_API_KEY,
+            http_client=_openai_http_client,
+        )
     return _openai_client
+
+
+async def _openai_keepalive_loop() -> None:
+    """Keep the TLS session warm; httpx otherwise closes idle sockets after keepalive_expiry."""
+    while True:
+        await asyncio.sleep(_OPENAI_KEEPALIVE_PING_SECONDS)
+        client = _openai_http_client
+        if client is None or client.is_closed:
+            return
+        try:
+            await client.get(_OPENAI_ORIGIN_URL)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(f"OpenAI connection keepalive ping failed: {exc}")
+
+
+async def initialize_openai_client() -> None:
+    """
+    Create the shared OpenAI HTTP pool at process start and warm TCP+TLS.
+    Safe to call if OpenAI is unreachable — requests still work later, just colder.
+    """
+    global _openai_keepalive_task
+    get_openai_client()
+    http_client = _openai_http_client
+    if http_client is None:
+        return
+
+    started = time.perf_counter()
+    try:
+        response = await http_client.get(_OPENAI_ORIGIN_URL)
+        logger.info(
+            f"OpenAI HTTP pool warmed in {(time.perf_counter() - started) * 1000:.0f}ms "
+            f"(status={response.status_code}, keepalive={_OPENAI_KEEPALIVE_EXPIRY_SECONDS:.0f}s, "
+            f"http2={_openai_using_http2})"
+        )
+    except Exception as exc:
+        logger.warning(f"OpenAI HTTP pool warmup failed: {exc}")
+
+    if _openai_keepalive_task is None or _openai_keepalive_task.done():
+        _openai_keepalive_task = asyncio.create_task(
+            _openai_keepalive_loop(),
+            name="openai-http-keepalive",
+        )
+
+
+async def close_openai_client() -> None:
+    """Close the shared OpenAI HTTP pool. Call from application/worker shutdown."""
+    global _openai_client, _openai_http_client, _openai_keepalive_task
+    if _openai_keepalive_task is not None:
+        _openai_keepalive_task.cancel()
+        try:
+            await _openai_keepalive_task
+        except asyncio.CancelledError:
+            pass
+        _openai_keepalive_task = None
+
+    if _openai_client is not None:
+        try:
+            await _openai_client.close()
+            logger.info("OpenAI client connection closed.")
+        except Exception as exc:
+            logger.warning(f"Error closing OpenAI client: {exc}")
+        finally:
+            _openai_client = None
+            _openai_http_client = None
 
 
 async def get_embeddings(
@@ -49,25 +183,29 @@ async def get_embeddings(
         logger.warning("No texts provided for embedding generation")
         return []
     
+    timings: dict[str, float] = {}
+    trace_token = _openai_http_trace.set(timings)
+    started = time.perf_counter()
     try:
         client = get_openai_client()
-        
-        # Call OpenAI embeddings API
         response = await client.embeddings.create(
             model=model,
             input=texts,
             dimensions=dimensions
         )
-        
-        # Extract embeddings from response
         embeddings = [item.embedding for item in response.data]
-        
-        logger.debug(f"Generated {len(embeddings)} embeddings using model {model} with dimension {dimensions}")
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        logger.info(
+            f"OpenAI embeddings done in {elapsed_ms:.0f}ms "
+            f"(model={model}, {_format_openai_http_trace(timings, texts)})"
+        )
         return embeddings
         
     except Exception as e:
         logger.error(f"Error generating embeddings: {e}")
         raise
+    finally:
+        _openai_http_trace.reset(trace_token)
 
 
 async def openai_chat_completion_non_reasoning(params: Dict[str, Any]) -> Union[str, AsyncGenerator[str, None]]:

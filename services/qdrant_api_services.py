@@ -1,8 +1,11 @@
+import time
+from typing import Sequence
+
 from logging_config import get_logger
 
 from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue
 
-from services.qdrant_services import get_qdrant_client_instance
+from services.qdrant_services import get_qdrant_client_instance, get_qdrant_transport
 
 logger = get_logger()
 
@@ -44,13 +47,15 @@ async def search_qdrant_collection(
     vector: list,
     filters: dict = None,
     limit: int = 10,
-    with_payload: bool = True,
+    with_payload: bool | Sequence[str] = True,
 ):
     """
     Search for similar points in a Qdrant collection using the shared AsyncQdrantClient.
 
-    Reuses the singleton client initialized at startup (no per-request httpx client).
+    Reuses the singleton client initialized at startup (gRPC keep-alive when available).
+    Pass ``with_payload`` as field names to avoid shipping unused payload over the wire.
     """
+    started = time.perf_counter()
     try:
         client = get_qdrant_client_instance()
         response = await client.query_points(
@@ -59,9 +64,20 @@ async def search_qdrant_collection(
             query_filter=_dict_filter_to_qdrant_filter(filters),
             limit=limit,
             with_payload=with_payload,
+            with_vectors=False,
         )
         search_results = _scored_points_to_results(response.points)
-        logger.info(f"Found {len(search_results)} results in collection '{collection_name}'")
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        payload_desc = (
+            f"fields={len(with_payload)}"
+            if isinstance(with_payload, Sequence) and not isinstance(with_payload, (str, bytes))
+            else f"all={with_payload}"
+        )
+        logger.info(
+            f"Found {len(search_results)} results in collection '{collection_name}' "
+            f"in {elapsed_ms:.0f}ms (transport={get_qdrant_transport()}, "
+            f"limit={limit}, payload={payload_desc})"
+        )
         return search_results
 
     except Exception as e:
