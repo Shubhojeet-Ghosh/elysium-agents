@@ -40,6 +40,7 @@ jobs:
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_KEY }}
           timeout: 60s
+          command_timeout: 5m
           script_stop: true
           script: |
             export PATH="$HOME/.local/bin:$PATH"
@@ -48,10 +49,17 @@ jobs:
             uv sync
             sudo systemctl restart elysium-agents
             sudo systemctl restart elysium-agents-worker
-            sleep 3
-            systemctl is-active elysium-agents
-            systemctl is-active elysium-agents-worker
-            curl -fsS http://127.0.0.1:7000/docs > /dev/null
+            for i in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:7000/docs > /dev/null; then
+                echo "App is up"
+                systemctl is-active elysium-agents-worker
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "App did not come up"
+            sudo journalctl -u elysium-agents -n 50 --no-pager
+            exit 1
 
       - name: Restore original SSH rule
         if: always() && env.ORIG_RULE != ''
