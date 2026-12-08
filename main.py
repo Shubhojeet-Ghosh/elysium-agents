@@ -14,7 +14,7 @@ from routes.main_router import main_router
 from services.redis_services import initialize_redis_client, close_redis_client
 from services.mongo_services import initialize_mongo_client, close_mongo_client
 from services.qdrant_services import initialize_qdrant_client, close_qdrant_client
-from services.open_ai_services import initialize_openai_client, close_openai_client
+from services.open_ai_services import close_openai_client
 from services.mongo_indexes import create_mongo_indexes
 from sockets import socketio_app
 
@@ -40,8 +40,6 @@ async def lifespan(app: FastAPI):
     
     from services.elysium_atlas_services.qdrant_collection_helpers import ensure_kb_qdrant_collections_exist
     await ensure_kb_qdrant_collections_exist()
-
-    await initialize_openai_client()
     
     yield
     

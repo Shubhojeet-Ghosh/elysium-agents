@@ -21,7 +21,6 @@ _OPENAI_ORIGIN_URL = "https://api.openai.com/v1"
 _openai_client: Optional[AsyncOpenAI] = None
 _openai_http_client: Optional[httpx.AsyncClient] = None
 _openai_keepalive_task: Optional[asyncio.Task] = None
-_openai_using_http2 = False
 _openai_http_trace: ContextVar[dict[str, float] | None] = ContextVar(
     "openai_http_trace",
     default=None,
@@ -52,14 +51,11 @@ def _openai_http_limits() -> httpx.Limits:
 
 
 def _build_openai_http_client() -> httpx.AsyncClient:
-    global _openai_using_http2
     limits = _openai_http_limits()
     try:
         import h2  # noqa: F401
-        _openai_using_http2 = True
         transport = _TracedAsyncHTTPTransport(http2=True, limits=limits)
     except ImportError:
-        _openai_using_http2 = False
         transport = _TracedAsyncHTTPTransport(http2=False, limits=limits)
     return DefaultAsyncHttpxClient(transport=transport, limits=limits)
 
@@ -79,10 +75,25 @@ def _format_openai_http_trace(timings: dict[str, float], texts: list[str]) -> st
     )
 
 
+def _start_openai_keepalive_if_possible() -> None:
+    """After the first real request, ping so httpx does not drop the idle TLS session."""
+    global _openai_keepalive_task
+    if _openai_keepalive_task is not None and not _openai_keepalive_task.done():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _openai_keepalive_task = loop.create_task(
+        _openai_keepalive_loop(),
+        name="openai-http-keepalive",
+    )
+
+
 def get_openai_client() -> AsyncOpenAI:
     """
     Get or create the OpenAI client instance.
-    Reuses one AsyncOpenAI + httpx pool so TLS handshakes are not paid per request.
+    First request pays TLS; the shared httpx pool reuses that connection afterward.
     """
     global _openai_client, _openai_http_client
     if _openai_client is None:
@@ -91,6 +102,7 @@ def get_openai_client() -> AsyncOpenAI:
             api_key=settings.OPENAI_API_KEY,
             http_client=_openai_http_client,
         )
+        _start_openai_keepalive_if_possible()
     return _openai_client
 
 
@@ -107,35 +119,6 @@ async def _openai_keepalive_loop() -> None:
             raise
         except Exception as exc:
             logger.debug(f"OpenAI connection keepalive ping failed: {exc}")
-
-
-async def initialize_openai_client() -> None:
-    """
-    Create the shared OpenAI HTTP pool at process start and warm TCP+TLS.
-    Safe to call if OpenAI is unreachable — requests still work later, just colder.
-    """
-    global _openai_keepalive_task
-    get_openai_client()
-    http_client = _openai_http_client
-    if http_client is None:
-        return
-
-    started = time.perf_counter()
-    try:
-        response = await http_client.get(_OPENAI_ORIGIN_URL)
-        logger.info(
-            f"OpenAI HTTP pool warmed in {(time.perf_counter() - started) * 1000:.0f}ms "
-            f"(status={response.status_code}, keepalive={_OPENAI_KEEPALIVE_EXPIRY_SECONDS:.0f}s, "
-            f"http2={_openai_using_http2})"
-        )
-    except Exception as exc:
-        logger.warning(f"OpenAI HTTP pool warmup failed: {exc}")
-
-    if _openai_keepalive_task is None or _openai_keepalive_task.done():
-        _openai_keepalive_task = asyncio.create_task(
-            _openai_keepalive_loop(),
-            name="openai-http-keepalive",
-        )
 
 
 async def close_openai_client() -> None:
