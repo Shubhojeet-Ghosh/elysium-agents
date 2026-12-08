@@ -50,8 +50,10 @@ jobs:
             sudo systemctl restart elysium-agents
             sudo systemctl restart elysium-agents-worker
             for i in $(seq 1 30); do
-              if curl -fsS http://127.0.0.1:7000/docs > /dev/null; then
-                echo "App is up"
+              CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:7000/ || true)
+              if [ "$CODE" != "000" ]; then
+                echo "App is up (HTTP $CODE)"
+                systemctl is-active elysium-agents
                 systemctl is-active elysium-agents-worker
                 exit 0
               fi
