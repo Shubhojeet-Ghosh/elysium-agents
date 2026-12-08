@@ -1,0 +1,58 @@
+name: Deploy to Lightsail
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      INSTANCE: ${{ secrets.LIGHTSAIL_INSTANCE_NAME }}
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4.0.2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Save SSH rule and allow runner IP
+        run: |
+          RUNNER_IP=$(curl -fsS https://checkip.amazonaws.com | tr -d '\n')
+          ORIG=$(aws lightsail get-instance-port-states --instance-name "$INSTANCE" \
+            --query 'portStates[?fromPort==`22`] | [0]' --output json \
+            | jq -c '{fromPort,toPort,protocol,cidrs,ipv6Cidrs,cidrListAliases} | with_entries(select(.value != null))')
+          [ "$(echo "$ORIG" | jq -r .fromPort)" = "22" ] || { echo "No SSH rule found"; exit 1; }
+          echo "ORIG_RULE=$ORIG" >> "$GITHUB_ENV"
+          NEW=$(echo "$ORIG" | jq -c --arg ip "$RUNNER_IP/32" '.cidrs += [$ip]')
+          aws lightsail open-instance-public-ports --instance-name "$INSTANCE" --port-info "$NEW"
+          sleep 10
+
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          timeout: 60s
+          script_stop: true
+          script: |
+            export PATH="$HOME/.local/bin:$PATH"
+            cd /home/ubuntu/elysium-agents
+            git pull origin main
+            uv sync
+            sudo systemctl restart elysium-agents
+            sudo systemctl restart elysium-agents-worker
+            sleep 3
+            systemctl is-active elysium-agents
+            systemctl is-active elysium-agents-worker
+            curl -fsS http://127.0.0.1:7000/docs > /dev/null
+
+      - name: Restore original SSH rule
+        if: always() && env.ORIG_RULE != ''
+        run: aws lightsail open-instance-public-ports --instance-name "$INSTANCE" --port-info "$ORIG_RULE"
